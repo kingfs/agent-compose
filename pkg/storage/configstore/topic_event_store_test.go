@@ -560,12 +560,13 @@ func TestLateDeliveryOutcomeCannotReviveCanceledClaim(t *testing.T) {
 			return store.MarkEventNoSubscriber(ctx, "late-no-subscriber", "claim-late-no-subscriber", now)
 		}},
 		{"retry release", func() error {
+			// The store derives next_attempt_at from the attempt count, so the
+			// release carries no schedule of its own.
 			return store.ReleaseEventClaim(ctx, events.ReleaseEventClaimRequest{
-				EventID:       "late-retry",
-				ClaimID:       "claim-late-retry",
-				Status:        domain.TopicEventDispatchRetrying,
-				LastError:     "transient failure",
-				NextAttemptAt: now.Add(time.Minute),
+				EventID:   "late-retry",
+				ClaimID:   "claim-late-retry",
+				Status:    domain.TopicEventDispatchRetrying,
+				LastError: "transient failure",
 			})
 		}},
 	}
