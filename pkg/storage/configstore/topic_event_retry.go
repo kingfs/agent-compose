@@ -64,8 +64,14 @@ func (s *eventStore) claimedEventAttempts(ctx context.Context, eventID, claimID 
 // update, so a claim another worker already reclaimed is left alone.
 func (s *eventStore) releaseEventClaimForRetry(ctx context.Context, eventID, claimID, reason string) error {
 	attempts, ok, err := s.claimedEventAttempts(ctx, eventID, claimID)
-	if err != nil || !ok {
+	if err != nil {
 		return err
+	}
+	if !ok {
+		// The claim is gone: the event was canceled or another dispatcher
+		// reclaimed it. Leave the row alone and report the loss, so a caller
+		// that prepared work for this claim knows it must not execute it.
+		return fmt.Errorf("release event claim for retry: event %s claim lost: %w", eventID, events.ErrEventClaimLost)
 	}
 	policy := s.eventRetryPolicy()
 	now := time.Now().UTC()
