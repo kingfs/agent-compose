@@ -217,17 +217,6 @@ func TestManagedSchedulerErrorHelpersCoverage(t *testing.T) {
 	if issue := projectSchedulerBuildIssue(errors.New("boom")); issue.Path != "schedulers" || issue.Message != "boom" {
 		t.Fatalf("fallback scheduler build issue = %#v", issue)
 	}
-
-	var cleaned bool
-	cleanupFailedScheduler(context.Background(), ReconcileSchedulerOptions{
-		CleanupFailedScheduler: func(_ context.Context, scheduler domain.ProjectSchedulerRecord, schedulerID string) {
-			cleaned = scheduler.SchedulerID == "scheduler-1" && schedulerID == "scheduler-1"
-		},
-	}, domain.ProjectSchedulerRecord{SchedulerID: "scheduler-1"}, "scheduler-1")
-	if !cleaned {
-		t.Fatal("cleanupFailedScheduler did not invoke callback")
-	}
-	cleanupFailedScheduler(context.Background(), ReconcileSchedulerOptions{}, domain.ProjectSchedulerRecord{}, "")
 }
 
 func TestDownProjectSandboxAndSchedulerWorkflows(t *testing.T) {
@@ -346,7 +335,8 @@ func (controllerCoverageSchedulerValidator) Refresh(context.Context) error {
 }
 
 type controllerCoverageStore struct {
-	projects []domain.ProjectRecord
+	projects  []domain.ProjectRecord
+	commitErr error
 }
 
 func (s *controllerCoverageStore) GetProject(_ context.Context, id string) (domain.ProjectRecord, error) {
@@ -402,6 +392,17 @@ func (s *controllerCoverageStore) MarkProjectRemoved(_ context.Context, projectI
 
 func (s *controllerCoverageStore) SaveProjectRevision(context.Context, domain.ProjectRevisionRecord) (domain.ProjectRevisionRecord, bool, error) {
 	return domain.ProjectRevisionRecord{}, false, nil
+}
+
+func (s *controllerCoverageStore) AppendProjectRevision(context.Context, domain.ProjectRevisionRecord) (domain.ProjectRevisionRecord, bool, error) {
+	return domain.ProjectRevisionRecord{Revision: 1}, true, nil
+}
+
+func (s *controllerCoverageStore) CommitProjectApply(_ context.Context, commit ProjectApplyCommit) (ProjectApplyResult, error) {
+	if s.commitErr != nil {
+		return ProjectApplyResult{}, s.commitErr
+	}
+	return ProjectApplyResult{Project: commit.Project, Agents: commit.Agents}, nil
 }
 
 func (s *controllerCoverageStore) GetProjectRevision(context.Context, string, int64) (domain.ProjectRevisionRecord, error) {

@@ -1,0 +1,120 @@
+package configstore
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/chaitin/agent-compose/internal/projects"
+	domain "github.com/chaitin/agent-compose/pkg/model"
+)
+
+// CommitProjectApply writes the project row, every agent, every reconciled
+// scheduler, and the current_revision pointer in one transaction. A failure
+// anywhere leaves the previously committed revision fully intact.
+func (s *projectStore) CommitProjectApply(ctx context.Context, commit projects.ProjectApplyCommit) (projects.ProjectApplyResult, error) {
+	if commit.Revision <= 0 {
+		return projects.ProjectApplyResult{}, fmt.Errorf("project revision is required")
+	}
+	project, err := projects.NormalizeRecord(commit.Project)
+	if err != nil {
+		return projects.ProjectApplyResult{}, err
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return projects.ProjectApplyResult{}, fmt.Errorf("get project apply conn: %w", err)
+	}
+	// Close on every exit path; the explicit Close after the commit releases the
+	// connection before the read-back because the store may be limited to one
+	// connection.
+	defer func() { _ = conn.Close() }()
+	// Kept as SQL: SQLite takes its write lock with BEGIN IMMEDIATE, and
+	// PostgreSQL serializes the first write (the project upsert below) on the
+	// project row, before any child is written. Two applies therefore cannot
+	// interleave their children and pointer. An ent transaction begins deferred
+	// and cannot keep the raw statements below on this explicitly reserved
+	// connection.
+	if _, err := conn.ExecContext(ctx, s.dialect.BeginWriteStatement()); err != nil {
+		return projects.ProjectApplyResult{}, fmt.Errorf("begin project apply tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+	client := newEntConnClient(s.dialect, conn)
+
+	project.CurrentRevision = commit.Revision
+	if _, err := upsertProjectRow(ctx, conn, project); err != nil {
+		return projects.ProjectApplyResult{}, err
+	}
+	for _, agent := range commit.Agents {
+		if _, err := upsertProjectAgentRecord(ctx, client, agent); err != nil {
+			return projects.ProjectApplyResult{}, err
+		}
+	}
+	for _, write := range commit.Schedulers {
+		if _, err := upsertProjectSchedulerRecord(ctx, client, write.Record); err != nil {
+			return projects.ProjectApplyResult{}, err
+		}
+		if _, err := replaceSchedulerTriggers(ctx, client, write.Record.ID, write.Triggers, write.Reschedule); err != nil {
+			return projects.ProjectApplyResult{}, err
+		}
+	}
+	for _, removal := range commit.RemovedSchedulers {
+		if _, err := setProjectSchedulerEnabledRecord(ctx, client, removal.ProjectID, removal.SchedulerID, false); err != nil {
+			// A scheduler that vanished between planning and commit is already
+			// in the state the apply wants.
+			if errors.Is(err, domain.ErrNotFound) {
+				continue
+			}
+			return projects.ProjectApplyResult{}, err
+		}
+	}
+	// Kept as SQL: the pointer advance is the commit point of the apply and must
+	// share the reserved connection with the child writes above. The
+	// current_revision comparison keeps the pointer monotonic: an apply that
+	// reserved an older revision than the one already committed must not move it
+	// backwards. Equality is allowed so an unchanged spec can be replayed.
+	result, err := conn.ExecContext(ctx, `UPDATE project SET current_revision = ?, spec_hash = ?, updated_at = ?, removed_at = 0 WHERE id = ? AND current_revision <= ?`,
+		commit.Revision, project.SpecHash, time.Now().UTC().Unix(), project.ID, commit.Revision)
+	if err != nil {
+		return projects.ProjectApplyResult{}, fmt.Errorf("advance project revision pointer %s: %w", project.ID, err)
+	}
+	if rows, _ := result.RowsAffected(); rows == 0 {
+		// The upsert above guarantees the row exists, so a zero-row update means
+		// the pointer already advanced past this revision. Read it back to keep
+		// the missing-row error distinct, then fail with a conflict; the deferred
+		// ROLLBACK undoes every child write of this apply.
+		var current int64
+		if err := conn.QueryRowContext(ctx, `SELECT current_revision FROM project WHERE id = ?`, project.ID).Scan(&current); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return projects.ProjectApplyResult{}, domain.ResourceError(domain.ErrNotFound, "project", project.ID, fmt.Sprintf("project %s not found", project.ID), nil)
+			}
+			return projects.ProjectApplyResult{}, fmt.Errorf("load project revision pointer %s: %w", project.ID, err)
+		}
+		return projects.ProjectApplyResult{}, fmt.Errorf("%w: project %s current revision %d is ahead of revision %d", projects.ErrRevisionConflict, project.ID, current, commit.Revision)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return projects.ProjectApplyResult{}, fmt.Errorf("commit project apply tx: %w", err)
+	}
+	committed = true
+	_ = conn.Close()
+
+	stored, err := s.GetProject(ctx, project.ID)
+	if err != nil {
+		return projects.ProjectApplyResult{}, fmt.Errorf("reload applied project %s: %w", project.ID, err)
+	}
+	agents, err := s.ListProjectAgents(ctx, project.ID)
+	if err != nil {
+		return projects.ProjectApplyResult{}, err
+	}
+	schedulers, err := s.ListProjectSchedulers(ctx, project.ID)
+	if err != nil {
+		return projects.ProjectApplyResult{}, err
+	}
+	return projects.ProjectApplyResult{Project: stored, Agents: agents, Schedulers: schedulers}, nil
+}
